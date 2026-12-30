@@ -28,7 +28,7 @@ export type {
   PeripheralWriteOptions,
   HostScanOptions,
 } from './types';
-export { PeripheralLost, PeripheralRebound } from './types';
+export { LinkNotClosed, PeripheralLost, PeripheralRebound } from './types';
 
 // Phase 0 legacy shim — wraps an existing BLEAdapter as Host + Peripheral.
 // Re-exported so consumers building custom hosts can compose with it.

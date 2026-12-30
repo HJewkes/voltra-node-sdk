@@ -40,7 +40,7 @@ import type {
   PeripheralStatusCallback,
   PeripheralWriteOptions,
 } from './types';
-import { PeripheralLost, PeripheralRebound } from './types';
+import { LinkNotClosed, PeripheralLost, PeripheralRebound } from './types';
 import { createLogger } from '../../shared/logger';
 
 const log = createLogger('NobleHost');
@@ -180,7 +180,27 @@ export interface NobleHostConfig {
    * state. Default 1500ms.
    */
   availabilityTimeoutMs?: number;
+  /**
+   * How long (ms) one write may take, counted from when it goes out and not
+   * from when it was queued. At the limit the peripheral is `'lost'`, the
+   * writes queued behind it reject without going out, and the link is closed.
+   * Default {@link DEFAULT_WRITE_TIMEOUT_MS}.
+   */
+  writeTimeoutMs?: number;
 }
+
+/**
+ * Default for {@link NobleHostConfig.writeTimeoutMs}. Reasoned, not measured:
+ * dropping the link of a loaded device costs more than a few seconds of
+ * waiting, so a short radio fade should be able to pass first.
+ */
+export const DEFAULT_WRITE_TIMEOUT_MS = 8_000;
+
+/** How long a new connection waits for the device's previous link to close. */
+export const LINK_CLOSE_TIMEOUT_MS = 5_000;
+
+/** The longest delay a timer can hold; a longer one would fire at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 const DEFAULT_SCAN_TIMEOUT_MS = 10_000;
 const DEFAULT_AVAILABILITY_TIMEOUT_MS = 1_500;
@@ -207,6 +227,44 @@ function findCharacteristic(
   targetUuid: string
 ): NobleCharacteristicLike | null {
   return characteristics.find((c) => uuidsEqual(c.uuid, targetUuid)) ?? null;
+}
+
+function checkedWriteTimeout(ms: number): number {
+  if (!(ms > 0 && ms <= MAX_TIMER_MS)) {
+    throw new RangeError(`writeTimeoutMs must be above 0 and at most ${MAX_TIMER_MS}, got ${ms}`);
+  }
+  return ms;
+}
+
+/** Settle as `work` does, or reject with `onLimit()` once `ms` have passed. */
+async function withLimit<T>(work: Promise<T>, ms: number, onLimit: () => Error): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(onLimit()), ms);
+  });
+  try {
+    return await Promise.race([work, limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Links that were told to close and have not yet. Keyed by noble's own
+ * peripheral, which a later dial of the same device reuses.
+ */
+const closingLinks = new WeakMap<NoblePeripheralLike, Promise<void>>();
+
+/**
+ * Close a link, once: noble keeps only the latest `disconnectAsync()` caller,
+ * so a second call would leave the first one waiting for good.
+ */
+function closeLink(underlying: NoblePeripheralLike): Promise<void> {
+  const underWay = closingLinks.get(underlying);
+  if (underWay) return underWay;
+  const closing = underlying.disconnectAsync().finally(() => closingLinks.delete(underlying));
+  closingLinks.set(underlying, closing);
+  return closing;
 }
 
 // =============================================================================
@@ -237,6 +295,7 @@ export class NobleHost implements BluetoothHost {
   private readonly bindings: NobleBindingType;
   private readonly defaultScanTimeoutMs: number;
   private readonly availabilityTimeoutMs: number;
+  private readonly writeTimeoutMs: number;
 
   /**
    * Cached noble singleton. Populated on first scan/availability/dial.
@@ -264,6 +323,7 @@ export class NobleHost implements BluetoothHost {
     this.bindings = config.bindings ?? 'default';
     this.defaultScanTimeoutMs = config.defaultScanTimeoutMs ?? DEFAULT_SCAN_TIMEOUT_MS;
     this.availabilityTimeoutMs = config.availabilityTimeoutMs ?? DEFAULT_AVAILABILITY_TIMEOUT_MS;
+    this.writeTimeoutMs = checkedWriteTimeout(config.writeTimeoutMs ?? DEFAULT_WRITE_TIMEOUT_MS);
   }
 
   /**
@@ -389,11 +449,14 @@ export class NobleHost implements BluetoothHost {
       );
     }
 
+    await this.waitForLinkToClose(payload.peripheral);
+
     const wrapped = new NoblePeripheral(
       payload.peripheral,
       discovery.id,
       discovery.name,
-      this.config
+      this.config,
+      this.writeTimeoutMs
     );
 
     // _dial flips status to 'disconnected' on failure paths and rethrows;
@@ -401,6 +464,17 @@ export class NobleHost implements BluetoothHost {
     await wrapped._dial(options);
 
     return wrapped;
+  }
+
+  /**
+   * A write may still be hanging on a link that is closing. Connecting before
+   * it has closed would let a new write run beside that one.
+   */
+  private async waitForLinkToClose(underlying: NoblePeripheralLike): Promise<void> {
+    const closing = closingLinks.get(underlying);
+    if (!closing) return;
+    await withLimit(closing, LINK_CLOSE_TIMEOUT_MS, () => new LinkNotClosed(underlying.id));
+    this.ensureNotDisposed();
   }
 
   async isAvailable(): Promise<boolean> {
@@ -464,6 +538,8 @@ export class NobleHost implements BluetoothHost {
  *     `PeripheralRebound` first (and DOES NOT mutate status — the
  *     underlying noble.Peripheral may still be alive, just bound to a
  *     different device).
+ *   - A `write()` that has not settled within the write limit does the same
+ *     as a failed one, and closes the link: only that ends the hung write.
  */
 export class NoblePeripheral implements Peripheral {
   readonly id: string;
@@ -480,6 +556,7 @@ export class NoblePeripheral implements Peripheral {
   readonly _underlying: NoblePeripheralLike;
 
   private readonly bleConfig: BLEServiceConfig;
+  private readonly writeTimeoutMs: number;
 
   private writeChar: NobleCharacteristicLike | null = null;
   private notifyChar: NobleCharacteristicLike | null = null;
@@ -529,12 +606,14 @@ export class NoblePeripheral implements Peripheral {
     underlying: NoblePeripheralLike,
     id: string,
     name: string | null,
-    bleConfig: BLEServiceConfig
+    bleConfig: BLEServiceConfig,
+    writeTimeoutMs: number = DEFAULT_WRITE_TIMEOUT_MS
   ) {
     this._underlying = underlying;
     this.id = id;
     this.name = name;
     this.bleConfig = bleConfig;
+    this.writeTimeoutMs = writeTimeoutMs;
   }
 
   get status(): PeripheralStatus {
@@ -670,15 +749,27 @@ export class NoblePeripheral implements Peripheral {
     try {
       // noble's `writeAsync(data, withoutResponse)` — pass FALSE to
       // request a write-with-response (the default Voltra contract).
-      await this.writeChar.writeAsync(Buffer.from(data), !withResponse);
+      const write = this.writeChar.writeAsync(Buffer.from(data), !withResponse);
+      await withLimit(write, this.writeTimeoutMs, () => this.giveUpOnWrite());
     } catch (e) {
       // Treat any write failure as proof the link is dead. Flip status
       // before re-raising so the SDK reconnect-handler sees a
-      // consistent surface.
-      this.transition('lost');
+      // consistent surface. A disconnect already under way keeps its own.
+      if (this._status === 'connected') this.transition('lost');
       const message = e instanceof Error ? e.message : String(e);
       throw new PeripheralLost(this.id, this._status, `BLE write failed: ${message}`);
     }
+  }
+
+  /**
+   * Close the link a write hangs on. This runs before the status changes, so
+   * a listener that dials again at once already finds the link closing.
+   */
+  private giveUpOnWrite(): Error {
+    if (this._status === 'connected') {
+      closeLink(this._underlying).catch((e: unknown) => log.warn('closing a hung link failed:', e));
+    }
+    return new Error(`no answer within ${this.writeTimeoutMs} ms`);
   }
 
   onNotification(callback: NotificationCallback): () => void {
@@ -703,7 +794,7 @@ export class NoblePeripheral implements Peripheral {
     }
     this.transition('disconnecting');
     try {
-      await this._underlying.disconnectAsync();
+      await closeLink(this._underlying);
     } catch (e) {
       log.debug('disconnectAsync threw, continuing teardown:', e);
     }

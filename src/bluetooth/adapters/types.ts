@@ -394,6 +394,25 @@ export class PeripheralLost extends Error {
 }
 
 /**
+ * Thrown by `BluetoothHost.dial()` when the previous link to the same device
+ * was told to close and has not. Connecting anyway could let a new write run
+ * beside one that still hangs on the old link.
+ */
+export class LinkNotClosed extends Error {
+  /** The device whose previous link is still open. */
+  readonly peripheralId: string;
+
+  constructor(peripheralId: string) {
+    super(
+      `The previous connection to ${peripheralId} has not closed, so a new one is not safe yet. ` +
+        "Turn the device's Bluetooth off and on, or restart this program, then connect again."
+    );
+    this.name = 'LinkNotClosed';
+    this.peripheralId = peripheralId;
+  }
+}
+
+/**
  * Thrown by `Peripheral.write()` when the underlying-library handle has
  * been silently rebound to a DIFFERENT device since this `Peripheral`
  * was dialed. The canonical reproducer is the upstream `webbluetooth`
