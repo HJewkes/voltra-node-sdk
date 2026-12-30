@@ -330,15 +330,17 @@ export class VoltraClient {
   private guidedLoadEndTimer: ReturnType<typeof setTimeout> | null = null;
 
   // <Bug-22> Rowing two-stage entry state
-  /** Whether `enterRowMode()` has run since the last cleanup() / setMode(). */
+  /** Whether `enterRowMode()` has run since the last cleanup() / setMode() / stop. */
   private _rowSubMenuOpen = false;
   /**
-   * Whether `startRow()` has run since the last cleanup() / setMode(). The
+   * Whether `startRow()` has run since the last cleanup() / setMode() / stop. The
    * SDK can't yet decode confirmation frames, so this flag reflects
    * "command issued" rather than "device confirmed live."
    */
   private _rowStarted = false;
   private readonly rowReassertScheduler = new ReassertScheduler();
+  /** How often a row was called off. A row start notes it to see a stop that came meanwhile. */
+  private rowCallOffs = 0;
   // </Bug-22>
 
   // Bootstrap-replay buffer: caches the most recent settings cascade so a
@@ -712,6 +714,8 @@ export class VoltraClient {
     }
 
     const deviceId = this._connectedDeviceId;
+    // Only the writes: until the link is closed, the device may still be rowing.
+    this.callOffRow();
 
     // Mark this as a voluntary disconnect. The adapter's
     // `setConnectionState('disconnected')` (called inside
@@ -918,9 +922,7 @@ export class VoltraClient {
     }
 
     // Reset rowing state if user is moving to a non-Rowing mode.
-    this.rowReassertScheduler.cancel();
-    this._rowSubMenuOpen = false;
-    this._rowStarted = false;
+    this.endRow();
     // </Bug-22>
 
     const cmd = getModeCommand(mode);
@@ -978,6 +980,8 @@ export class VoltraClient {
    * {@link startRow} to commit into a live rowing session.
    *
    * Idempotent — calling repeatedly is safe.
+   *
+   * @throws CommandError when a stop, a mode change or a disconnect called the row off meanwhile.
    */
   async enterRowMode(): Promise<void> {
     this.ensureControlReady();
@@ -987,12 +991,14 @@ export class VoltraClient {
       throw new CommandError('Rowing mode command not available in protocol data', 'enterRowMode');
     }
 
+    const callOffs = this.rowCallOffs;
     try {
       await this.writeFrame(cmd);
+      this.assertRowNotCalledOff(callOffs, 'enterRowMode');
       this._rowSubMenuOpen = true;
       this._rowStarted = false;
     } catch (e) {
-      if (e instanceof ConnectionError) throw e;
+      if (e instanceof ConnectionError || e instanceof CommandError) throw e;
       throw new CommandError(
         `Failed to enter row mode: ${this.getErrorMessage(e)}`,
         'enterRowMode'
@@ -1022,6 +1028,8 @@ export class VoltraClient {
    *
    * @param distance Optional preset — pass `'JustRow'` (or omit) for a
    *   free row; `'M50'` is independently verified, the rest are inferred.
+   * @throws CommandError when a stop, a mode change or a disconnect called the row off meanwhile.
+   *   Nothing more is sent then, and no reassert is scheduled.
    */
   async startRow(distance: RowingDistancePreset = 'JustRow'): Promise<void> {
     this.ensureControlReady();
@@ -1046,12 +1054,15 @@ export class VoltraClient {
     const scrSwitch = buildRowScrSwitchFrame(action);
     const refresh = buildVendorStateRefreshFrame();
 
+    const callOffs = this.rowCallOffs;
     try {
       await this.writeFrame(scrSwitch);
+      this.assertRowNotCalledOff(callOffs, 'startRow');
       await this.writeFrame(refresh);
+      this.assertRowNotCalledOff(callOffs, 'startRow');
       this._rowStarted = true;
     } catch (e) {
-      if (e instanceof ConnectionError) throw e;
+      if (e instanceof ConnectionError || e instanceof CommandError) throw e;
       throw new CommandError(`Failed to start row: ${this.getErrorMessage(e)}`, 'startRow');
     }
 
@@ -1068,6 +1079,8 @@ export class VoltraClient {
       if (attemptId !== this.rowReassertScheduler.currentAttemptId) return;
       try {
         await this.adapter!.write(scrSwitch);
+        // A stop may have been written behind the first of the pair.
+        if (callOffs !== this.rowCallOffs) return;
         await this.adapter!.write(refresh);
       } catch (e) {
         // Reassert failures are non-fatal — we'll have at least one more
@@ -1083,8 +1096,29 @@ export class VoltraClient {
   }
 
   /**
+   * Send nothing more for a row: no pending reassert, and not the rest of a start or a reassert
+   * that is still going out. Called before the stop is written, so that the stop comes last.
+   */
+  private callOffRow(): void {
+    this.rowCallOffs += 1;
+    this.rowReassertScheduler.cancel();
+  }
+
+  /** {@link callOffRow}, and the client no longer counts as rowing. */
+  private endRow(): void {
+    this.callOffRow();
+    this._rowSubMenuOpen = false;
+    this._rowStarted = false;
+  }
+
+  private assertRowNotCalledOff(callOffs: number, command: string): void {
+    if (callOffs === this.rowCallOffs) return;
+    throw new CommandError('The row start was called off before it finished', command);
+  }
+
+  /**
    * True if {@link startRow} has been called since the last connect /
-   * mode-change. This reflects "command issued" — not necessarily
+   * mode-change / stop. This reflects "command issued" — not necessarily
    * "device confirmed live" (the SDK doesn't yet decode confirmation
    * frames). Used by upstream MCP / mobile layers to gate session_start.
    */
@@ -2583,9 +2617,7 @@ export class VoltraClient {
       waiter.abort();
     }
     // <Bug-22>
-    this.rowReassertScheduler.cancel();
-    this._rowSubMenuOpen = false;
-    this._rowStarted = false;
+    this.endRow();
     // </Bug-22>
     // Drop any in-flight guided-load polling on disconnect — the device
     // is gone and the registers can no longer be read.
@@ -2991,6 +3023,7 @@ export class VoltraClient {
     expected: MotorReport,
     operation: string
   ): Promise<VoltraMotorState> {
+    if (expected === 'released') this.endRow();
     const since = this._motorReportGeneration;
     this._motorState = 'pending';
 
