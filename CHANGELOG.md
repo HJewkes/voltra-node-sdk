@@ -28,6 +28,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Mock RSSI noise tests no longer flake** (VW-969). `MockBLEConfig` takes an
   optional `random` source (default `Math.random`) for the mock's RSSI noise,
   and the noise tests use a seeded PRNG. Backward compatible.
+- **A stop is no longer followed by another row start** (VW-1238).
+  `startRow()` sends the start again up to three times over the next three
+  seconds, and only a mode change or a lost link cancelled that. Now
+  `unloadDevice()`, and `endSet()` or `stopRecording()` when they write a
+  stop, cancel it too, as `disconnect()` does from its first moment. The rest
+  of a start or a repeat that is still going out is not sent either.
+  `isRowingActive` is `false` after a stop, and the next row needs
+  `enterRowMode()` again.
+
+### Changed
+
+- **`enterRowMode()`, `startRow()` and `setMode(TrainingMode.Rowing)` can
+  reject with a `CommandError` when the row was called off** (VW-1238): a
+  stop, a mode change or a disconnect came before the start had finished.
+  Before, they resolved and the row start went out after the stop.
 
 ## [0.16.0] - 2026-11-20
 

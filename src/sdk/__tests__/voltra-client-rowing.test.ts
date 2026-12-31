@@ -21,7 +21,7 @@ import { CommandError, InvalidSettingError } from '../../errors';
 import { hexToBytes } from '../../shared/utils';
 import protocolData from '../../voltra/protocol/data/protocol-data.generated';
 import type { ProtocolData } from '../../voltra/protocol/types';
-import { TrainingMode } from '../../voltra/protocol/constants';
+import { TrainingMode, Workout } from '../../voltra/protocol/constants';
 import { MOTOR_REPORT_VALUES, MOTOR_STATE_FIELD } from '../../voltra/protocol/device-state';
 import type { RowStartActionKey } from '../../voltra/protocol/rowing-frames';
 
@@ -320,6 +320,164 @@ describe('VoltraClient — Rowing two-stage entry (Bug 22)', () => {
       await vi.advanceTimersByTimeAsync(3500);
       expect(findRowScrSwitchWrite(adapter, ACTION.JustRow)).toBe(-1);
       expect(findRowScrSwitchWrite(adapter, ACTION.M1000)).not.toBe(-1);
+    });
+  });
+
+  describe('a stop calls off the row (VW-1238)', () => {
+    type Kind = 'enter' | 'screen' | 'refresh' | 'stop' | 'other';
+    const START: Kind[] = ['screen', 'refresh'];
+    /** Every write the device took, in order. */
+    let taken: Kind[];
+
+    function kindOf(data: Uint8Array): Kind {
+      const only = new RecordingAdapter();
+      only.writes.push(data);
+      if (findWrite(only, hexToBytes(protocol.commands.modes.rowing)) === 0) return 'enter';
+      if (findWrite(only, Workout.STOP) === 0) return 'stop';
+      if (findVendorRefreshWrite(only) === 0) return 'refresh';
+      const actions = Object.values(ACTION);
+      return actions.some((a) => findRowScrSwitchWrite(only, a) === 0) ? 'screen' : 'other';
+    }
+
+    /** Take one write at a time, as a real link does. The `nth` write from now waits for `free`. */
+    function queueWrites(nth = 0): { free: () => void } {
+      let free!: () => void;
+      const held = new Promise<void>((resolve) => (free = resolve));
+      let queue: Promise<unknown> = Promise.resolve();
+      let count = 0;
+      vi.spyOn(adapter, 'write').mockImplementation((data) => {
+        const hangs = (count += 1) === nth;
+        const mine = queue.then(async () => {
+          if (hangs) await held;
+          taken.push(kindOf(data));
+        });
+        queue = mine;
+        return mine;
+      });
+      return { free };
+    }
+
+    const stops: [string, () => Promise<void>][] = [
+      ['unloadDevice()', () => client.unloadDevice()],
+      ['disconnect()', () => client.disconnect()],
+    ];
+    const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+    const outcome = (call: Promise<void>) =>
+      call.then(
+        () => 'resolved',
+        (e: Error) => e
+      );
+
+    beforeEach(() => {
+      taken = [];
+    });
+
+    it('without a stop, a row start is sent once and then three more times', async () => {
+      queueWrites();
+      await client.enterRowMode();
+      await client.startRow();
+      await pass(5000);
+      expect(taken).toEqual(['enter', ...START, ...START, ...START, ...START]);
+    });
+
+    it.each(stops)('%s leaves no row start to send again', async (_name, stop) => {
+      queueWrites();
+      await client.enterRowMode();
+      await client.startRow();
+      void stop();
+      await pass(5000);
+      expect(taken.slice(0, 3)).toEqual(['enter', ...START]);
+      expect(taken.slice(3)).not.toContain('screen');
+      expect(client.isRowingActive).toBe(false);
+    });
+
+    it('disconnect() sends no row start while the link is still closing', async () => {
+      queueWrites();
+      await client.enterRowMode();
+      await client.startRow();
+      vi.spyOn(adapter, 'disconnect').mockReturnValue(new Promise(() => {}));
+      void client.disconnect();
+      await pass(5000);
+      expect(taken).toEqual(['enter', ...START]);
+      expect(client.isRowingActive).toBe(true);
+    });
+
+    it.each<[string, () => Promise<void>]>([
+      ['endSet()', () => client.endSet()],
+      ['stopRecording()', () => client.stopRecording()],
+    ])('%s stops a row that was started during a recording', async (_name, stop) => {
+      await flushAndAwait(client.startRecording());
+      queueWrites();
+      await client.enterRowMode();
+      await client.startRow();
+      void stop();
+      await pass(5000);
+      expect(taken.slice(0, 4)).toEqual(['enter', ...START, 'stop']);
+      expect(taken.slice(4)).not.toContain('screen');
+    });
+
+    it.each<[string, () => Promise<void>]>([
+      ['endSet()', () => client.endSet()],
+      ['stopRecording()', () => client.stopRecording()],
+    ])('%s with no recording writes no stop, so the row goes on', async (_name, stop) => {
+      queueWrites();
+      await client.enterRowMode();
+      await client.startRow();
+      await stop();
+      expect(client.isRowingActive).toBe(true);
+      await pass(5000);
+      expect(taken).toEqual(['enter', ...START, ...START, ...START, ...START]);
+    });
+
+    it.each([
+      ['opening write', 1, ['enter', 'stop']],
+      ['first start write', 2, ['enter', 'screen', 'stop']],
+      ['second start write', 3, ['enter', 'screen', 'refresh', 'stop']],
+    ])('during the %s, the start rejects and sends nothing more', async (_name, nth, sent) => {
+      const { free } = queueWrites(nth);
+      const row = outcome(client.setMode(TrainingMode.Rowing));
+      await pass(100);
+      void client.unloadDevice();
+      free();
+      await pass(5000);
+
+      expect(await row).toBeInstanceOf(CommandError);
+      expect(String(await row)).toContain('called off');
+      expect(taken.slice(0, sent.length)).toEqual(sent);
+      expect(taken.slice(sent.length).filter((kind) => kind !== 'other')).toEqual([]);
+      expect(client.isRowingActive).toBe(false);
+    });
+
+    it('between the two writes of a re-send, the second is not sent', async () => {
+      const { free } = queueWrites(4);
+      await client.enterRowMode();
+      await client.startRow();
+      await pass(800);
+      void client.unloadDevice();
+      free();
+      await pass(5000);
+      expect(taken.slice(0, 5)).toEqual(['enter', ...START, 'screen', 'stop']);
+      expect(taken.slice(5).filter((kind) => kind !== 'other')).toEqual([]);
+    });
+
+    it('a row started right after the stop runs in full', async () => {
+      queueWrites();
+      await client.enterRowMode();
+      await client.startRow();
+      void client.unloadDevice();
+      await client.setMode(TrainingMode.Rowing);
+      expect(client.isRowingActive).toBe(true);
+      await pass(5000);
+      const row = taken.slice(taken.indexOf('stop') + 1).filter((kind) => kind !== 'other');
+      expect(row).toEqual(['enter', ...START, ...START, ...START, ...START]);
+    });
+
+    it('a second start during the first does not call it off', async () => {
+      queueWrites();
+      await client.enterRowMode();
+      const both = [outcome(client.startRow('JustRow')), outcome(client.startRow('M500'))];
+      await pass(10);
+      expect(await Promise.all(both)).toEqual(['resolved', 'resolved']);
     });
   });
 
