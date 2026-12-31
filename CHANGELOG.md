@@ -7,8 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`NobleHostConfig.writeTimeoutMs`** sets how long one write may take on the
+  noble backend (VW-1239). The default is 8 seconds.
+- **`LinkNotClosed`** is the error `NobleHost.dial()` rejects with when the
+  device's previous link was told to close and has not within 5 seconds. Its
+  message says what the user can do.
+
 ### Fixed
 
+- **A write that never settles no longer holds a device for good** (VW-1239).
+  On the noble backend one hung write kept every later write to that device
+  waiting, a stop included. At the limit the device now counts as
+  disconnected: the hung write and those queued behind it reject, none of the
+  queued ones goes out, and the link is closed. `dial()` waits for a closing
+  link before it connects again, so a new write cannot run beside the hung
+  one. A device that was holding a load may still hold it after this. The web,
+  React Native and `webbluetooth` backends are unchanged and have no limit.
 - **Mock RSSI noise tests no longer flake** (VW-969). `MockBLEConfig` takes an
   optional `random` source (default `Math.random`) for the mock's RSSI noise,
   and the noise tests use a seeded PRNG. Backward compatible.

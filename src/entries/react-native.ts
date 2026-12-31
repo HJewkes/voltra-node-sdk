@@ -220,7 +220,7 @@ export type {
   PeripheralWriteOptions,
   HostScanOptions,
 } from '../bluetooth/adapters/types';
-export { PeripheralLost, PeripheralRebound } from '../bluetooth/adapters/types';
+export { LinkNotClosed, PeripheralLost, PeripheralRebound } from '../bluetooth/adapters/types';
 export { LegacyAdapterHost, LegacyAdapterPeripheral } from '../bluetooth/adapters/legacy-shim';
 export type { LegacyAdapterHostOptions } from '../bluetooth/adapters/legacy-shim';
 
